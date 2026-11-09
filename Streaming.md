@@ -1,84 +1,62 @@
 # Streaming
 
-Two methods return a live, token-by-token stream of the reply instead of waiting for the whole thing:
+`SendMessageStreamAsync` and `GroupAiResponseStreamAsync` return an `IAsyncEnumerable(Of String)` of text chunks as the AI generates them (first byte after ~1-3 s).
 
-- `KindroidClient.SendMessageStreamAsync(aiId, message, [cancellationToken])`
-- `KindroidClient.GroupAiResponseStreamAsync(groupId, aiId, [cancellationToken])`
+## What the server actually sends
+- `Content-Type: text/event-stream`, but the body is **plain text, not SSE** (no `data:` lines).
+- Chunks are arbitrary token fragments (often 1-3 characters of CJK text).
+- **Whitespace-only chunks are real text.** The first chunk of a reply was observed to be a single space. The library never filters chunks; concatenate them exactly as received.
+- Characters can be split across network reads; the library reassembles them.
+- Errors detected before generation (`400`, `429`, …) arrive as a normal status code with a plain-text body, and are thrown as `KindroidException` when you start enumerating.
 
-Both return `IAsyncEnumerable(Of String)`, where each item is a chunk of text as it arrives from the server. Internally they're nearly identical, so this page covers them together.
+The sequence is **lazy**: nothing is sent until you start enumerating. Cancel with the token you pass in, or simply stop and dispose; disposing mid-stream aborts the HTTP request.
 
-## The problem: VB.NET has no `Await foreach`
+## Consuming it
 
-C# 8 added `await foreach` specifically for consuming `IAsyncEnumerable(Of T)`. VB.NET never got an equivalent syntax. Every streaming consumer in this library — and every consumer you write against it — has to fall back to the **manual enumerator pattern**:
-
+### VB.NET
+Visual Basic has no `Await ForEach`, **and its compiler rejects `Await` inside `Finally` (error BC36943)**, so the manual `GetAsyncEnumerator` loop with `Finally Await DisposeAsync()` (shown in 1.x docs) does not compile. Use the extension methods instead:
 ```vb
-Dim enumerator = client.SendMessageStreamAsync(aiId, message).GetAsyncEnumerator()
-Try
-    While Await enumerator.MoveNextAsync()
-        Dim chunk As String = enumerator.Current
-        Console.Write(chunk)
-    End While
-Finally
-    Await enumerator.DisposeAsync()
-End Try
+Imports Kindroid.Library
+
+' Print as it arrives
+Await client.SendMessageStreamAsync("ai_abc123", "Tell me a story.").
+    ForEachAsync(Sub(chunk) Console.Write(chunk))
+
+' Async handler (the next chunk is not requested until it completes)
+Await client.SendMessageStreamAsync("ai_abc123", "Hi").
+    ForEachAwaitAsync(Function(chunk) outputStream.WriteAsync(chunk))
+
+' Whole reply as a string
+Dim full As String = Await client.SendMessageStreamAsync("ai_abc123", "Hi").ReadAllTextAsync()
+```
+### F#
+```fsharp
+do! client.SendMessageStreamAsync("ai_abc123", "Tell me a story.")
+          .ForEachAsync(fun chunk -> Console.Write chunk)
+let! full = client.SendMessageStreamAsync("ai_abc123", "Hi").ReadAllTextAsync()
+```
+### C#
+```csharp
+await foreach (var chunk in client.SendMessageStreamAsync("ai_abc123", "Tell me a story."))
+    Console.Write(chunk);
+
+// cancellation
+using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+await foreach (var chunk in client.SendMessageStreamAsync("ai_abc123", "Hi").WithCancellation(cts.Token))
+    Console.Write(chunk);
+```
+### C++/CLI *(not compiled)*
+C++/CLI cannot `await foreach`; use the extension method with a delegate:
+```cpp
+void Print(String^ chunk) { Console::Write(chunk); }
+...
+AsyncEnumerableExtensions::ForEachAsync(
+    client->SendMessageStreamAsync("ai_abc123", "Tell me a story.", CancellationToken()),
+    gcnew Action<String^>(&Print), CancellationToken())->GetAwaiter().GetResult();
 ```
 
-This is exactly what `For Each ... Next` + `await foreach` does for you in C# — `GetAsyncEnumerator()` gets the enumerator, `MoveNextAsync()` advances it (and returns `False` when the stream ends), `Current` reads the latest item, and `DisposeAsync()` in a `Finally` block guarantees cleanup (closing the underlying HTTP stream) even if you break out early or an exception is thrown mid-stream.
+## Rendering note
+Replies use `*action*` and `**bold**` markup, and may contain `[` `]`. Escape before handing text to markup-based UIs (the `Test` project does this for Spectre.Console).
 
-You'll see this exact shape three times in the codebase: inside `SendMessageStreamAsync`, inside `GroupAiResponseStreamAsync`, and inside `StreamingHelper.ReadChunksAsync` — and you should reuse it anywhere you consume one of these streams yourself.
-
-## How it works internally
-
-Both streaming methods follow the same architecture:
-
-1. The method creates an unbounded `Channel(Of String)` (`System.Threading.Channels`), configured with `SingleWriter = True` / `SingleReader = True` since there's exactly one producer and one consumer.
-2. It immediately returns `ch.Reader.ReadAllAsync(cancellationToken)` — an `IAsyncEnumerable(Of String)` backed by the channel's reader. This is what the caller actually iterates.
-3. Meanwhile, a background `Task.Run(...)` does the real work:
-   - POSTs the request with `Stream = True` and `HttpCompletionOption.ResponseHeadersRead` (so it doesn't wait for the full body before returning).
-   - Hands the response to `StreamingHelper.ReadChunksAsync`, which reads raw bytes off the HTTP response stream in 4096-character buffers and yields each non-empty chunk as a `String`.
-   - Forwards every chunk into the channel via `ch.Writer.WriteAsync(...)`.
-   - On success, calls `ch.Writer.Complete()` so the consumer's loop ends naturally.
-   - On failure, calls `ch.Writer.TryComplete(ex)` instead — the exception is rethrown to the consumer the next time they call `MoveNextAsync()`, so a failed stream surfaces as a normal `Try/Catch` around your consuming loop, not a silently empty sequence.
-   - A `Finally` block disposes the `HttpResponseMessage` no matter what.
-
-In short: **the channel is the bridge** between "background task pushing HTTP bytes" and "caller pulling text chunks," and it's also what carries exceptions across that boundary.
-
-## Consuming it in your own code
-
-```vb
-Private Async Function PrintStreamedReplyAsync(client As KindroidClient, aiId As String, message As String) As Task
-    Dim enumerator = client.SendMessageStreamAsync(aiId, message).GetAsyncEnumerator()
-    Try
-        While Await enumerator.MoveNextAsync()
-            Console.Write(enumerator.Current)
-        End While
-    Catch ex As KindroidException
-        Console.WriteLine($"{vbCrLf}Stream failed: {ex.StatusCode} {ex.Message}")
-    Finally
-        Await enumerator.DisposeAsync()
-    End Try
-    Console.WriteLine()
-End Function
-```
-
-A couple of things worth calling out:
-
-- **`Try/Catch` goes around the loop, not just one call.** Since the exception can surface from any `MoveNextAsync()` call partway through the stream, wrap the whole `While` loop.
-- **Always dispose the enumerator in `Finally`.** This releases the underlying HTTP stream/response promptly, especially important if you `Exit While` early or an exception is thrown.
-- **Cancellation works as normal.** Pass a `CancellationToken` into the streaming method and/or into `GetAsyncEnumerator(cancellationToken)`; cancelling it stops the background read loop and propagates an `OperationCanceledException` to your consumer.
-
-## `Sub Main` and async streaming
-
-If you're calling a streaming method from a console app's `Sub Main`, remember that VB's `Sub Main` can't itself be `Await`-aware in a way the runtime will wait for. The standard pattern is to keep `Sub Main` synchronous and block on an async entry point:
-
-```vb
-Sub Main(args As String())
-    MainAsync(args).GetAwaiter().GetResult()
-End Sub
-
-Private Async Function MainAsync(args As String()) As Task
-    ' ... Await client.SendMessageStreamAsync(...) here, using the manual loop above
-End Function
-```
-
-If `Sub Main` were declared `Async Sub`, it would return as soon as it hit the first `Await`, and the process could exit before any of your streamed output is ever printed.
+## Rate limiting while streaming
+A stream is one request. See [Error Handling](Error-Handling#rate-limits) for 429 behaviour.

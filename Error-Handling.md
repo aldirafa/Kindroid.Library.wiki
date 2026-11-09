@@ -1,52 +1,66 @@
 # Error Handling
 
-Every method on `KindroidClient` throws `Kindroid.Library.Exceptions.KindroidException` when the API responds with a non-success HTTP status. You will never see a raw `HttpRequestException` bubble up from a failed API call — only connectivity-level failures (DNS, TLS, timeouts, etc.) would surface as something else.
+## Exceptions
+Every non-2xx response throws a `KindroidException` (or subclass) carrying `StatusCode` and the server's plain-text `ResponseBody`.
 
-## `KindroidException`
-
-| Member | Type | Description |
+| Class | Status | Typical body |
 |---|---|---|
-| `StatusCode` | `Integer` | The HTTP status code returned by the API. |
-| `ResponseBody` | `String` | The raw response body returned by the API (may be empty if the body couldn't be read). |
-| `Message` | `String` (inherited) | A human-readable message combining the status code, a short description, and the response body, e.g. `Kindroid API Error 404 (Not Found - The AI or group was not found :{"error":"..."})`. |
+| `KindroidAuthenticationException` | 401 | `Unauthorized` |
+| `KindroidForbiddenException` | 403 | group chat without subscription |
+| `KindroidNotFoundException` | 404 | `AI not found` (rewind, update-info) |
+| `KindroidRateLimitException` | 429 | `Too Many Requests (API limit)` |
+| `KindroidException` | 400, 500, other | validation text, `AI not found`, `Invalid group ID.` … |
 
-Two constructors are available: `New(statusCode, responseBody)` and `New(statusCode, responseBody, innerException)` (the latter for wrapping a lower-level exception, though the library itself only ever uses the first).
+Note the server is inconsistent: an unknown AI is `400` for send/chat-break, `404` for rewind/update-info, and an **empty `200`** for history. Don't rely on 404 to detect "doesn't exist".
 
-## Status code → description mapping
-
-The exception's message includes a short, friendly description baked in for these statuses:
-
-| Status | Description |
-|---|---|
-| `400` | Bad Request |
-| `401` | Unauthorized - Check your API Key |
-| `403` | Forbidden - Have you subscribed? |
-| `404` | Not Found - The AI or group was not found |
-| `429` | Too Many Requests - You have exceeded your rate limit |
-| `500` | Internal Server Error |
-| *anything else* | Unknown Error |
-
-This mapping lives in `KindroidException.BuildMessage` and is purely for a friendlier `Message` string — `StatusCode` always carries the real numeric code regardless of whether it's in this table.
-
-## Catching it
-
+### VB.NET
 ```vb
-Imports Kindroid.Library.Exceptions
-
 Try
-    Dim reply = Await client.SendMessageAsync(aiId, "Hello!")
+    Dim reply = Await client.SendMessageAsync(aiId, text)
+Catch ex As KindroidRateLimitException
+    ' back off, then retry
+Catch ex As KindroidAuthenticationException
+    ' bad / revoked key
 Catch ex As KindroidException
-    Select Case ex.StatusCode
-        Case 401
-            Console.WriteLine("Your API key looks wrong or expired.")
-        Case 429
-            Console.WriteLine("Slow down - you're being rate limited.")
-        Case Else
-            Console.WriteLine($"API error {ex.StatusCode}: {ex.Message}")
-    End Select
+    Console.WriteLine($"{ex.StatusCode}: {ex.ResponseBody}")
 End Try
 ```
+### F#
+```fsharp
+try
+    let! reply = client.SendMessageAsync(aiId, text)
+    ()
+with
+| :? KindroidRateLimitException -> () // back off
+| :? KindroidException as ex -> printfn "%d: %s" ex.StatusCode ex.ResponseBody
+```
+### C#
+```csharp
+try { var reply = await client.SendMessageAsync(aiId, text); }
+catch (KindroidRateLimitException) { /* back off */ }
+catch (KindroidException ex) { Console.WriteLine($"{ex.StatusCode}: {ex.ResponseBody}"); }
+```
+### C++/CLI *(not compiled)*
+```cpp
+try { client->SendMessage(aiId, text); }
+catch (KindroidRateLimitException^) { /* back off */ }
+catch (KindroidException^ ex) { Console::WriteLine("{0}: {1}", ex->StatusCode, ex->ResponseBody); }
+```
 
-## In a streaming context
+Network failures (`HttpRequestException`), timeouts (`TaskCanceledException`) and your own cancellation (`OperationCanceledException`) are **not** wrapped; they propagate as-is, including from streams.
 
-Streaming methods (`SendMessageStreamAsync`, `GroupAiResponseStreamAsync`) still throw `KindroidException` for API-level failures — but since the request is made on a background task, the exception surfaces from your **consuming loop** (specifically, from a `MoveNextAsync()` call), not from the call that returns the `IAsyncEnumerable(Of String)` itself. Wrap the whole consuming loop in `Try/Catch`, not just the initial call. See [Streaming](Streaming) for a full example.
+## Argument validation
+Obvious mistakes are rejected before a request is sent (saving rate-limit budget): blank ids, empty message/greeting, `limit` outside 1-100, single-AI rewind count that is odd or < 2, group rewind count < 1, empty `AiList`. They throw `ArgumentException` / `ArgumentOutOfRangeException`.
+
+## Rate limits
+- The limiter is **per API key** and runs before routing: while you are limited, *every* request (even to unknown paths) returns `429`.
+- It was tripped by a burst of ~12 quick requests, and by rapid paging with tiny page sizes. It cleared in well under two minutes. The server sends **no `Retry-After`/rate-limit headers**, so `RetryAfter` is normally `Nothing`.
+- `get-chat-messages` additionally allows only **600 requests / 24 h**.
+- Mitigation: space calls out, use `pageSize` 100, and optionally let the library retry 429s:
+```vb
+Dim client As New KindroidClient(key, New KindroidClientOptions() With {.MaxRetries = 3, .RetryDelay = TimeSpan.FromSeconds(20)})
+```
+Retries are safe because a 429 means the request was not processed.
+
+## Other server errors
+A malformed request body gives `500 text/html: An unexpected error occurred`; the library always sends valid JSON, so you should only see this for bugs.

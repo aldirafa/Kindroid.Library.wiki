@@ -1,106 +1,68 @@
 # Group Chat
 
-Group chat lets the user and **multiple** Kindroid AIs talk in the same conversation, identified by a `groupId`. The flow is a bit more manual than single-AI chat: you post the user's message, ask the API whose turn it is, then ask that AI to respond.
+Group chats need an active Kindroid subscription (otherwise `403` → `KindroidForbiddenException`). Create and configure groups in the app; the API works on an existing `group_id`.
 
-## Send a user message
-
-| Method | Returns |
+| Operation | Method |
 |---|---|
-| `GroupUserMessage(groupId, message, [cancellationToken])` | nothing (blocks) |
-| `GroupUserMessageAsync(groupId, message, [cancellationToken])` | `Task` |
-| `GroupUserAudioMessage(groupId, audioUrl, [cancellationToken])` | nothing (blocks) |
-| `GroupUserAudioMessageAsync(groupId, audioUrl, [cancellationToken])` | `Task` |
+| Post a user message | `GroupUserMessage(Async)` (text) / `GroupUserAudioMessage(Async)` (audio URL) |
+| Whose turn? | `GroupGetTurn(Async)` |
+| AI reply | `GroupAiResponse(Async)`, `GroupAiResponseStreamAsync` |
+| Whole turn loop | `GroupRunTurnsAsync` |
+| History | `GetGroupChatMessages(Async)`, `EnumerateGroupChatMessagesAsync` |
+| Undo | `RewindGroupMessages(Async)`: **any** count ≥ 1 (no even rule) |
+| New chat | `GroupChatBreak(Async)` |
+| Edit group | `UpdateGroupInfo(Async)` |
 
-Both call `POST /groupchats-user-message`; the audio variant sends a voice message by URL instead of text (the two are mutually exclusive on the request body, `GroupUserMessageRequest`).
+## The turn loop
+1. Post the user's message.
+2. Ask `GroupGetTurn(allowUser:=True)`. An AI id → generate its reply; **empty = the user's turn**, stop.
+3. Repeat from 2.
 
+`GroupRunTurnsAsync` does steps 2-3 for you and yields each reply (capped by `maxTurns`, default 10, as a safety net).
+
+### VB.NET
 ```vb
-Await client.GroupUserMessageAsync(groupId, "Hey everyone, what are we doing this weekend?")
+Await client.GroupUserMessageAsync("group_1", "Good evening, everyone.")
+Await client.GroupRunTurnsAsync("group_1").ForEachAsync(
+    Sub(r) Console.WriteLine($"{r.AiId}: {r.Text}"))
 ```
-
-## Find out who speaks next
-
-| Method | Returns |
-|---|---|
-| `GroupGetTurn(groupId, [allowUser], [cancellationToken])` | `GroupGetTurnResult` (blocks) |
-| `GroupGetTurnAsync(groupId, [allowUser], [cancellationToken])` | `Task(Of GroupGetTurnResult)` |
-
-Calls `POST /groupchats-get-turn`. `allowUser` (default `True`) controls whether the user is allowed to be picked as the next speaker.
-
-`GroupGetTurnResult.AiId` is `Nothing` when it's the user's turn (i.e. AI generation has ended for now) — check `IsUserTurn` instead of comparing manually:
-
-```vb
-Dim turn = Await client.GroupGetTurnAsync(groupId, allowUser:=True)
-
-If turn.IsUserTurn Then
-    Console.WriteLine("Your turn to type something.")
-Else
-    Console.WriteLine($"{turn.AiId} is about to respond.")
-End If
+### F#
+```fsharp
+do! client.GroupUserMessageAsync("group_1", "Good evening, everyone.")
+do! client.GroupRunTurnsAsync("group_1")
+          .ForEachAsync(fun r -> printfn "%s: %s" r.AiId r.Text)
 ```
-
-## Generate an AI's response
-
-| Method | Returns |
-|---|---|
-| `GroupAiResponse(groupId, aiId, [cancellationToken])` | `String` (blocks) |
-| `GroupAiResponseAsync(groupId, aiId, [cancellationToken])` | `Task(Of String)` |
-| `GroupAiResponseStreamAsync(groupId, aiId, [cancellationToken])` | `IAsyncEnumerable(Of String)` — see [Streaming](Streaming) |
-
-Calls `POST /groupchats-ai-response` for whichever `aiId` `GroupGetTurn` told you should speak next.
-
-```vb
-Dim turn = Await client.GroupGetTurnAsync(groupId)
-If Not turn.IsUserTurn Then
-    Dim reply = Await client.GroupAiResponseAsync(groupId, turn.AiId)
-    Console.WriteLine($"[{turn.AiId}] {reply}")
-End If
+### C#
+```csharp
+await client.GroupUserMessageAsync("group_1", "Good evening, everyone.");
+await foreach (var r in client.GroupRunTurnsAsync("group_1"))
+    Console.WriteLine($"{r.AiId}: {r.Text}");
 ```
-
-A typical group-chat loop alternates `GroupUserMessage` → `GroupGetTurn` → `GroupAiResponse` (repeating the last two until `IsUserTurn` is `True` again).
-
-## Reset the conversation (chat break)
-
-| Method | Returns |
-|---|---|
-| `GroupChatBreak(groupId, greeting, [wipeCascaded], [cancellationToken])` | nothing (blocks) |
-| `GroupChatBreakAsync(groupId, greeting, [wipeCascaded], [cancellationToken])` | `Task` |
-
-Calls `POST /groupchats-chat-break`. Same idea as single-AI `ChatBreak`: ends the current group conversation, resets short-term memory, and starts the next one with `greeting`. `wipeCascaded` (default `False`) also wipes the group's cascaded long-term memory.
-
-## Read group chat history
-
-| Method | Returns |
-|---|---|
-| `GetGroupChatMessages(groupId, [limit], [startAfterTimestamp], [cancellationToken])` | `GetChatMessagesResponse` (blocks) |
-| `GetGroupChatMessagesAsync(groupId, [limit], [startAfterTimestamp], [cancellationToken])` | `Task(Of GetChatMessagesResponse)` |
-
-Same shape as single-AI history (see [Single-AI Chat](Single-AI-Chat#read-chat-history)), just keyed by `group_id` instead of `ai_id` against the same `GET /get-chat-messages` endpoint.
-
-## Rewind (delete) recent messages
-
-| Method | Returns |
-|---|---|
-| `RewindGroupMessages(groupId, count, [cancellationToken])` | nothing (blocks) |
-| `RewindGroupMessagesAsync(groupId, count, [cancellationToken])` | `Task` |
-
-Calls `POST /rewind-messages` with `group_id` instead of `ai_id`. Unlike the single-AI version, there's no even-count requirement noted for group rewinds.
-
-## Update group configuration
-
-| Method | Returns |
-|---|---|
-| `UpdateGroupInfo(request, [cancellationToken])` | nothing (blocks) |
-| `UpdateGroupInfoAsync(request, [cancellationToken])` | `Task` |
-
-Calls `POST /groupchats-update`. Takes an `UpdateGroupInfoRequest` — only `GroupId` is required; everything else (`AiList`, `GroupName`, `GroupContext`, `GroupDirective`, `CurrentScene`) is optional and left unchanged if `Nothing`.
-
-```vb
-Dim req As New UpdateGroupInfoRequest() With {
-    .GroupId = groupId,
-    .GroupName = "Weekend Planning Squad",
-    .AiList = New List(Of String) From {"ai_abc123", "ai_def456"}
+### C++/CLI *(not compiled)*
+```cpp
+client->GroupUserMessage("group_1", "Good evening, everyone.");
+GroupGetTurnResult^ turn = client->GroupGetTurn("group_1", true);
+while (!turn->IsUserTurn) {
+    Console::WriteLine("{0}: {1}", turn->AiId, client->GroupAiResponse("group_1", turn->AiId));
+    turn = client->GroupGetTurn("group_1", true);
 }
-Await client.UpdateGroupInfoAsync(req)
 ```
 
-Full field list is in [Models Reference](Models-Reference#updategroupinforequest).
+### Manual loop with streaming (VB.NET)
+```vb
+Dim turn = Await client.GroupGetTurnAsync("group_1")
+Do Until turn.IsUserTurn
+    Console.Write(turn.AiId & ": ")
+    Await client.GroupAiResponseStreamAsync("group_1", turn.AiId).ForEachAsync(Sub(c) Console.Write(c))
+    Console.WriteLine()
+    turn = Await client.GroupGetTurnAsync("group_1")
+Loop
+```
+
+## Quirks
+- `allowUser:=False` makes the server return an AI even when it would be the user's turn, so the loop would never end by itself (hence `maxTurns`).
+- An AI id that exists but is **not in the group** gets `200` with an **empty** reply; an unknown id gets `400 Invalid AI ID.` A group member was also seen returning an empty reply once, so treat `""` as "nothing to show", not as failure.
+- Voice messages: the URL must be reachable audio. A bad URL makes the server answer `500 Server error while transcribing`.
+- `UpdateGroupInfo`: `AiList` must contain ≥ 1 id and every id must be valid (`400 AI list is not valid`).
+- Unknown group ids are `400` (`Invalid group ID.` / `Group not found`), not `404`.
+- Group history items carry `DisplayName` (the AI's or your name); `Sender` is `"user"` or `"ai"`.

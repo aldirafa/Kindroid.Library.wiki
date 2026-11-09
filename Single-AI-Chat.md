@@ -1,256 +1,106 @@
 # Single-AI Chat
 
-These methods cover one-on-one conversations between the calling user and a single Kindroid AI, identified by its `aiId`.
+All methods take an `aiId`. Each has a sync and an `…Async` form; `cancellationToken` is always the last optional argument.
 
-## Send a message
+| Operation | Method | Notes |
+|---|---|---|
+| Send a message | `SendMessage` / `SendMessageAsync` | Returns the full reply (≈4-6 s). Empty message is rejected; whitespace-only is accepted by the server. |
+| Stream a reply | `SendMessageStreamAsync` | See [Streaming](Streaming). |
+| Read history | `GetChatMessages(Async)`, `EnumerateChatMessagesAsync` | Oldest first, 600 requests / 24 h. |
+| Undo | `RewindMessages(Async)` | `count` must be **even and ≥ 2**. |
+| New chat | `ChatBreak(Async)` | Greeting required. `wipeCascaded:=True` permanently erases long-term memory. |
+| Edit persona | `UpdateAiInfo(Async)` | Send only what you change. |
 
-| Method | Returns |
-|---|---|
-| `SendMessage(aiId, message, [cancellationToken])` | `String` (blocks until the full reply arrives) |
-| `SendMessageAsync(aiId, message, [cancellationToken])` | `Task(Of String)` |
-| `SendMessageStreamAsync(aiId, message, [cancellationToken])` | `IAsyncEnumerable(Of String)` — see [Streaming](Streaming) |
+## Send
 
-Calls `POST /send-message` under the hood.
-
-### Visual Basic
-
+### VB.NET
 ```vb
-' Synchronous
-Dim reply As String = client.SendMessage(aiId, "What's your favorite color?")
-
-' Async
-Dim reply As String = Await client.SendMessageAsync(aiId, "What's your favorite color?")
+Dim reply = Await client.SendMessageAsync("ai_abc123", "How was your day?")
 ```
-
-### C#
-
-```csharp
-// Synchronous
-string reply = client.SendMessage(aiId, "What's your favorite color?");
-
-// Async
-string reply = await client.SendMessageAsync(aiId, "What's your favorite color?");
-```
-
 ### F#
-
 ```fsharp
-// Synchronous
-let reply = client.SendMessage(aiId, "What's your favorite color?")
-
-// Async
-let! reply = client.SendMessageAsync(aiId, "What's your favorite color?") |> Async.AwaitTask
+let! reply = client.SendMessageAsync("ai_abc123", "How was your day?")
 ```
-
-### C++
-
-```cpp
-// Synchronous
-String^ reply = client->SendMessage(aiId, "What's your favorite color?");
-
-// Async (Requires C++20 / cliext)
-String^ reply = co_await client->SendMessageAsync(aiId, "What's your favorite color?");
-```
-
-For the streaming variant, see the dedicated [Streaming](Streaming) page — consuming `IAsyncEnumerable(Of String)` in VB.NET needs a manual enumerator loop.
-
-All three throw `KindroidException` if the API returns a non-success status.
-
-## Reset the conversation (chat break)
-
-| Method | Returns |
-|---|---|
-| `ChatBreak(aiId, greeting, [wipeCascaded], [cancellationToken])` | nothing (blocks) |
-| `ChatBreakAsync(aiId, greeting, [wipeCascaded], [cancellationToken])` | `Task` |
-
-Calls `POST /chat-break`. Ends the current conversation and resets the AI's short-term memory, starting the next conversation with `greeting` as its opening line.
-
-- `wipeCascaded` (default `False`) — also wipes the AI's cascaded **long-term** memory, not just short-term.
-
-### Visual Basic
-
-```vb
-Await client.ChatBreakAsync(aiId, greeting:="Hey, good to see you again!", wipeCascaded:=False)
-```
-
 ### C#
-
 ```csharp
-await client.ChatBreakAsync(aiId, greeting: "Hey, good to see you again!", wipeCascaded: false);
+string reply = await client.SendMessageAsync("ai_abc123", "How was your day?");
 ```
-
-### F#
-
-```fsharp
-let! _ = client.ChatBreakAsync(aiId, greeting = "Hey, good to see you again!", wipeCascaded = false) |> Async.AwaitTask
-```
-
-### C++
-
+### C++/CLI *(not compiled)*
 ```cpp
-co_await client->ChatBreakAsync(aiId, "Hey, good to see you again!", false, System::Threading::CancellationToken::None);
+String^ reply = client->SendMessage("ai_abc123", "How was your day?");
 ```
 
-## Read chat history
+## History
+History is returned **oldest first**, and a request without a cursor always returns the *oldest* page. To reach recent messages you page forward with `start_after_timestamp`; `EnumerateChatMessagesAsync` does this for you (use the default page size of 100 to spend as few of the 600 daily requests as possible). An unknown `aiId` returns an **empty page, not an error**.
 
-| Method | Returns |
-|---|---|
-| `GetChatMessages(aiId, [limit], [startAfterTimestamp], [cancellationToken])` | `GetChatMessagesResponse` (blocks) |
-| `GetChatMessagesAsync(aiId, [limit], [startAfterTimestamp], [cancellationToken])` | `Task(Of GetChatMessagesResponse)` |
-
-Calls `GET /get-chat-messages?ai_id=...`.
-
-- `limit` — page size, 1–100, defaults to 50 (server-side default; the parameter itself is optional and just omitted from the query string if not supplied).
-- `startAfterTimestamp` — pagination cursor; pass the previous page's `Pagination.LastTimestamp` to get the next page.
-
-### Visual Basic
-
+### VB.NET
 ```vb
-Dim page1 = Await client.GetChatMessagesAsync(aiId, limit:=50)
-
-For Each msg In page1.Messages
-    Console.WriteLine($"[{msg.Sender}] {msg.Message}")
+' One page
+Dim page = Await client.GetChatMessagesAsync("ai_abc123", limit:=50)
+For Each m In page.Messages
+    Console.WriteLine($"{m.SentAt:u} {If(m.IsFromUser, "me", m.DisplayName)}: {m.Message}")
 Next
-
-If page1.Pagination.HasMore Then
-    Dim page2 = Await client.GetChatMessagesAsync(aiId, limit:=50, startAfterTimestamp:=page1.Pagination.LastTimestamp)
+' Next page
+If page.Pagination.HasMore Then
+    Dim nextPage = Await client.GetChatMessagesAsync("ai_abc123", 50, page.Pagination.LastTimestamp)
 End If
+
+' Everything
+Await client.EnumerateChatMessagesAsync("ai_abc123").ForEachAsync(
+    Sub(m) Console.WriteLine(m.Message))
 ```
-
-### C#
-
-```csharp
-var page1 = await client.GetChatMessagesAsync(aiId, limit: 50);
-
-foreach (var msg in page1.Messages)
-{
-    Console.WriteLine($"[{msg.Sender}] {msg.Message}");
-}
-
-if (page1.Pagination.HasMore)
-{
-    var page2 = await client.GetChatMessagesAsync(aiId, limit: 50, startAfterTimestamp: page1.Pagination.LastTimestamp);
-}
-```
-
 ### F#
-
 ```fsharp
-let! page1 = client.GetChatMessagesAsync(aiId, limit = 50) |> Async.AwaitTask
+let! page = client.GetChatMessagesAsync("ai_abc123", Nullable 50)
+for m in page.Messages do
+    printfn "%s: %s" m.Sender m.Message
 
-for msg in page1.Messages do
-    printfn "[%s] %s" msg.Sender msg.Message
-
-if page1.Pagination.HasMore then
-    let! page2 = client.GetChatMessagesAsync(aiId, limit = 50, startAfterTimestamp = page1.Pagination.LastTimestamp) |> Async.AwaitTask
-    ()
+do! client.EnumerateChatMessagesAsync("ai_abc123")
+          .ForEachAsync(fun m -> printfn "%s" m.Message)
 ```
+### C#
+```csharp
+var page = await client.GetChatMessagesAsync("ai_abc123", limit: 50);
+foreach (var m in page.Messages) Console.WriteLine($"{m.SentAt:u} {m.Sender}: {m.Message}");
 
-### C++
-
+await foreach (var m in client.EnumerateChatMessagesAsync("ai_abc123"))
+    Console.WriteLine(m.Message);
+```
+### C++/CLI *(not compiled)*
 ```cpp
-GetChatMessagesResponse^ page1 = co_await client->GetChatMessagesAsync(aiId, 50, System::Nullable<Int64>(), System::Threading::CancellationToken::None);
-
-for each (ChatMessage^ msg in page1->Messages)
-{
-    Console::WriteLine("[{0}] {1}", msg->Sender, msg->Message);
-}
-
-if (page1->Pagination->HasMore)
-{
-    GetChatMessagesResponse^ page2 = co_await client->GetChatMessagesAsync(aiId, 50, page1->Pagination->LastTimestamp, System::Threading::CancellationToken::None);
-}
+GetChatMessagesResponse^ page = client->GetChatMessages("ai_abc123", 50);
+for each (ChatMessage^ m in page->Messages)
+    Console::WriteLine("{0}: {1}", m->Sender, m->Message);
 ```
 
-See [Models Reference](Models-Reference) for every field on `ChatMessage`, `PaginationInfo`, and `GetChatMessagesResponse` (image/video descriptions, attached links, etc.).
+Message fields: `Sender` is `"user"` or `"ai"` (`IsFromUser`/`IsFromAi`); `DisplayName` may be empty; `ImageUrls` is never `Nothing`; `SentAt` converts the millisecond `Timestamp`. `SenderType` is documented by Kindroid but was never observed in responses.
 
-## Rewind (delete) recent messages
+> `ChatBreak` does **not** remove earlier messages from history; the greeting is appended.
 
-| Method | Returns |
-|---|---|
-| `RewindMessages(aiId, count, [cancellationToken])` | nothing (blocks) |
-| `RewindMessagesAsync(aiId, count, [cancellationToken])` | `Task` |
-
-Calls `POST /rewind-messages`. Removes the `count` most-recent messages from the conversation.
-
-> For single-AI rewinds, `count` must be **even** — it removes whole user/AI exchanges, not individual messages.
-
-### Visual Basic .NET
-
+## Rewind (undo)
 ```vb
-Await client.RewindMessagesAsync(aiId, count:=2) ' removes the last user message + AI reply
+Await client.RewindMessagesAsync("ai_abc123", 2)   ' removes the last user+AI exchange
 ```
+Odd counts are rejected locally with `ArgumentOutOfRangeException` (the server would answer `400` because the chat must end on an AI message).
 
-### C#
-
-```csharp
-await client.RewindMessagesAsync(aiId, count: 2); // removes the last user message + AI reply
-```
-
-### F#
-
-```fsharp
-let! _ = client.RewindMessagesAsync(aiId, count = 2) |> Async.AwaitTask // removes the last user message + AI reply
-```
-
-### C++
-
-```cpp
-co_await client->RewindMessagesAsync(aiId, 2, System::Threading::CancellationToken::None); // removes the last user message + AI reply
-```
-
-## Update the AI's persona / configuration
-
-| Method | Returns |
-|---|---|
-| `UpdateAiInfo(request, [cancellationToken])` | nothing (blocks) |
-| `UpdateAiInfoAsync(request, [cancellationToken])` | `Task` |
-
-Calls `POST /update-info`. Takes an `UpdateAiInfoRequest` — only `AiId` is required; every other field is optional, and any field you leave `Nothing` is left unchanged on the server.
-
-### Visual Basic
-
+## Chat break
 ```vb
-Dim req As New UpdateAiInfoRequest() With {
-    .AiId = aiId,
-    .AiBackstory = "A retired astronaut who now runs a coffee shop.",
-    .CurrentScene = "Sitting behind the counter on a slow Tuesday afternoon."
-}
-Await client.UpdateAiInfoAsync(req)
+Await client.ChatBreakAsync("ai_abc123", "Good morning!")                       ' short-term memory only
+Await client.ChatBreakAsync("ai_abc123", "Fresh start.", wipeCascaded:=True)    ' PERMANENT
 ```
 
-### C#
-
+## Update persona
+Only non-`Nothing` fields are sent; an empty string clears the field.
+```vb
+Await client.UpdateAiInfoAsync(New UpdateAiInfoRequest() With {
+    .AiId = "ai_abc123",
+    .CurrentScene = "A quiet rainy cafe.",
+    .UserName = "Al"
+})
+```
 ```csharp
-var req = new UpdateAiInfoRequest
-{
-    AiId = aiId,
-    AiBackstory = "A retired astronaut who now runs a coffee shop.",
-    CurrentScene = "Sitting behind the counter on a slow Tuesday afternoon."
-};
-await client.UpdateAiInfoAsync(req);
+await client.UpdateAiInfoAsync(new UpdateAiInfoRequest { AiId = "ai_abc123", CurrentScene = "A quiet rainy cafe." });
 ```
-
-### F#
-
 ```fsharp
-let req = UpdateAiInfoRequest(
-            AiId = aiId, 
-            AiBackstory = "A retired astronaut who now runs a coffee shop.", 
-            CurrentScene = "Sitting behind the counter on a slow Tuesday afternoon."
-          )
-let! _ = client.UpdateAiInfoAsync(req) |> Async.AwaitTask
+do! client.UpdateAiInfoAsync(UpdateAiInfoRequest(AiId = "ai_abc123", CurrentScene = "A quiet rainy cafe."))
 ```
-
-### C++
-
-```cpp
-UpdateAiInfoRequest^ req = gcnew UpdateAiInfoRequest();
-req->AiId = aiId;
-req->AiBackstory = "A retired astronaut who now runs a coffee shop.";
-req->CurrentScene = "Sitting behind the counter on a slow Tuesday afternoon.";
-
-co_await client->UpdateAiInfoAsync(req, System::Threading::CancellationToken::None);
-```
-
-Full field list (name, gender, backstory, key memories, response directive, example message, additional context, current scene, the user's name/gender as the AI should address them) is in [Models Reference](Models-Reference#updateaiinforequest).
